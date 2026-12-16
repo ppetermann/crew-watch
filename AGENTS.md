@@ -94,12 +94,6 @@ any normal host with `build-essential`, plain `cargo build` works and the shim
 is unnecessary; CI (ubuntu-latest) has gcc by default. See
 `docs/development.md`.
 
-### Sharp edge: ureq 3.6 changes the TLS provider
-
-ureq 3.6.0's `rustls` feature builds aws-lc-rs, not ring. `Cargo.lock` holds ureq
-at 3.5.x, so a plain `cargo update` must be followed by
-`cargo update -p ureq --precise 3.5.2` until `Cargo.toml` deals with it.
-
 ### Sharp edge: regenerating the README screenshots
 
 `docs/img/*.png` must never be captured against the real fleet: a synthetic
