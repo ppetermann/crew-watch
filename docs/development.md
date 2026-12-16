@@ -21,6 +21,19 @@ tests run against a stand-in server on the loopback address and never reach
 OpenRouter; the harness key tests read sample files in a temporary home and
 never the real home or environment.
 
+Dev and test builds carry line tables for this crate and no debug info for
+dependencies, so in a panic backtrace dependency frames show a symbol name
+without file:line. For a one-off build with more:
+
+```sh
+# full debug info for this crate and its dependencies (works for `cargo test` too);
+# the variable alone covers this crate only
+CARGO_PROFILE_DEV_DEBUG=2 cargo build --config 'profile.dev.package."*".debug=true'
+
+# release build with debug info
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release
+```
+
 CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) runs
 `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` and
 `cargo test --all`, then the clippy and test steps again with

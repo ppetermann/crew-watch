@@ -44,12 +44,13 @@ toml = { version = "1.2", default-features = false, features = ["parse", "serde"
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 
 [profile.dev]
-# Line tables are enough for file:line in panic backtraces; full debug info
-# only bloats target/ and slows builds.
+# Line tables are enough for file:line of this crate's frames in panic
+# backtraces; full debug info only bloats target/ and slows builds. For a
+# one-off build with more, see docs/development.md.
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
-# Dependencies do not need debug info in dev builds.
+# No debug info for dependencies: their backtrace frames show symbol names only.
 debug = false
 
 [profile.release]
