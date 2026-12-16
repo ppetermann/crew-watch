@@ -22,8 +22,9 @@ OpenRouter; the harness key tests read sample files in a temporary home and
 never the real home or environment.
 
 Dev and test builds carry line tables for this crate and no debug info for
-dependencies, so in a panic backtrace dependency frames show a symbol name
-without file:line. For a one-off build with more:
+dependencies, so in a panic backtrace most dependency frames show a symbol name
+without file:line (generic dependency code is compiled into this crate and keeps
+it). For a one-off build with more:
 
 ```sh
 # full debug info for this crate and its dependencies (works for `cargo test` too);
