@@ -139,7 +139,8 @@ truncation.
 
 **The task line shortens, the project prefix survives.** Under width pressure
 the title is what gives; only when the column cannot hold the project name at
-all does the project itself ellipsize.
+all does the project itself ellipsize. For a `yolo=on` task the protected prefix
+is `project [yolo]` (`taskinfo::task_prefix`), so the marker survives with it.
 
 **Quota rows share a grid.** Multiple provider rows use common column positions
 so the bars stack. Alignment is the first fidelity dropped on a narrow terminal;

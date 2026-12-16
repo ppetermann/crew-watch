@@ -397,7 +397,7 @@ passed to another program.
 
 ## Use as a library
 
-Since 0.4.0 the crate is also a library, `crew_watch`, with the data behind the
+Since 0.5.0 the crate is also a library, `crew_watch`, with the data behind the
 TUI: the process snapshot, agent detection with subtree CPU/memory, and the
 firstmate task, activity and PR-poll reads. Turn off the default `tui` feature
 so the terminal UI and its dependencies are not compiled:
@@ -426,7 +426,7 @@ samples, so the first one reads 0%. Every row carries the raw stamps behind its 
 line's verb and `[at=]` time, the turn record's `ts=`) so a caller can judge
 staleness itself, plus the pull request firstmate's merge poll is armed for.
 
-Since 0.5.0 a fleet row also carries what a reader needs to tell where a task
+A fleet row also carries what a reader needs to tell where a task
 stands in its delivery: the task's kind, mode, branch, registered PR and launch
 time from its record, its whole status log (verb, time, decision key and text
 per line), its last green local gate, the planner's estimate from the backlog

@@ -16,7 +16,7 @@ When updating this file, preserve this bar for all agents and keep entries conci
 Rust TUI: htop-style system overview + a per-agent table (one row per running AI
 runtime, with subtree-aggregated CPU/mem). Linux and macOS. One crate, two
 targets: the `crew_watch` library (`src/lib.rs`, the data layer, public API since
-0.4.0) and the `crew-watch` binary behind the default `tui` feature
+0.5.0) and the `crew-watch` binary behind the default `tui` feature
 (`required-features`; ratatui/crossterm/clap are optional deps of that feature).
 The OpenRouter reader (`ureq` + rustls/ring, `toml`) sits behind the default
 `openrouter` feature, which `tui` implies.
