@@ -138,8 +138,10 @@ by unit and precision (`848.6MiB` → `849MiB` → `849M`) instead of by
 truncation.
 
 **The task line shortens, the project prefix survives.** Under width pressure
-the title is what gives; only when the column cannot hold the project name at
-all does the project itself ellipsize.
+the title is what gives; only when the column cannot hold the whole prefix does
+the prefix itself ellipsize, from the right. The prefix is the project name, or
+`project [yolo]` for a `yolo=on` task (`taskinfo::task_prefix`), so the marker
+outlives the title but is cut before the project name.
 
 **Quota rows share a grid.** Multiple provider rows use common column positions
 so the bars stack. Alignment is the first fidelity dropped on a narrow terminal;

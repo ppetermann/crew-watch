@@ -36,19 +36,24 @@ crossterm = { version = "0.28", optional = true }
 clap = { version = "4.5", features = ["derive", "env"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = { version = "3.5", default-features = false, features = ["rustls"], optional = true }
+# Held at 3.5.x: from 3.6 on, ureq's `rustls` feature builds aws-lc-rs, not ring.
+# Costs: a library user who needs ureq 3.6+ alongside the `openrouter` feature
+# cannot resolve. To lift it, use `rustls-no-provider` and configure ring here,
+# or accept aws-lc-rs and update the docs that name ring.
+ureq = { version = "~3.5", default-features = false, features = ["rustls"], optional = true }
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 
 [profile.dev]
-# Line tables are enough for file:line in panic backtraces; full debug info
-# only bloats target/ and slows builds.
+# Line tables are enough for file:line of this crate's frames in panic
+# backtraces; full debug info only bloats target/ and slows builds. For a
+# one-off build with more, see docs/development.md.
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
-# Dependencies do not need debug info in dev builds.
+# No debug info for dependencies; see docs/development.md for what that costs.
 debug = false
 
 [profile.release]

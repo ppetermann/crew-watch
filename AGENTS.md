@@ -16,7 +16,7 @@ When updating this file, preserve this bar for all agents and keep entries conci
 Rust TUI: htop-style system overview + a per-agent table (one row per running AI
 runtime, with subtree-aggregated CPU/mem). Linux and macOS. One crate, two
 targets: the `crew_watch` library (`src/lib.rs`, the data layer, public API since
-0.4.0) and the `crew-watch` binary behind the default `tui` feature
+0.5.0) and the `crew-watch` binary behind the default `tui` feature
 (`required-features`; ratatui/crossterm/clap are optional deps of that feature).
 The OpenRouter reader (`ureq` + rustls/ring, `toml`) sits behind the default
 `openrouter` feature, which `tui` implies.
@@ -93,12 +93,6 @@ link-only shim cannot: if a shim shadows a real gcc, build with `CC=gcc`. On
 any normal host with `build-essential`, plain `cargo build` works and the shim
 is unnecessary; CI (ubuntu-latest) has gcc by default. See
 `docs/development.md`.
-
-### Sharp edge: ureq 3.6 changes the TLS provider
-
-ureq 3.6.0's `rustls` feature builds aws-lc-rs, not ring. `Cargo.lock` holds ureq
-at 3.5.x, so a plain `cargo update` must be followed by
-`cargo update -p ureq --precise 3.5.2` until `Cargo.toml` deals with it.
 
 ### Sharp edge: regenerating the README screenshots
 
