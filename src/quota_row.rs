@@ -232,7 +232,7 @@ fn reset_secs(resets_at: Option<&str>, now_epoch: u64) -> Option<u64> {
 /// other row needs).
 pub fn build_provider_line(p: &ProviderQuota, now_epoch: u64, width: usize) -> Vec<RowSegment> {
     if !has_usage_windows(p) {
-        return dim_status_line(&p.id, &p.status, p.error.as_deref());
+        return dim_status_line(p);
     }
     if p.windows.is_empty() {
         return figures_only_line(p, width);
@@ -407,7 +407,7 @@ pub fn build_quota_rows(
         .iter()
         .map(|p| {
             if !has_usage_windows(p) {
-                dim_status_line(&p.id, &p.status, p.error.as_deref())
+                dim_status_line(p)
             } else if p.windows.is_empty() {
                 figures_only_line(p, width)
             } else {
@@ -440,11 +440,7 @@ fn once_line(p: &ProviderQuota, now_epoch: u64) -> String {
 /// (`openrouter  1d $3.20  gpt-4.1 $2.10, ..., rest $0.02`).
 pub fn once_lines(p: &ProviderQuota, now_epoch: u64) -> Vec<String> {
     if !has_usage_windows(p) {
-        return vec![format!(
-            "{}: {}",
-            p.id,
-            status_phrase(&p.status, p.error.as_deref())
-        )];
+        return vec![format!("{}: {}", p.id, status_phrase(p))];
     }
     let prefix = format!("{:<7}  ", p.id);
     if p.windows.is_empty() {
@@ -496,18 +492,24 @@ pub fn dialog_note(p: &ProviderQuota) -> String {
         let plan = p.plan.as_deref().unwrap_or("-");
         format!("{} · {}", plan, status_word(&p.status))
     } else {
-        status_phrase(&p.status, p.error.as_deref())
+        status_phrase(p)
     }
 }
 
-/// Short human phrase for a non-live provider's dim line.
-fn status_phrase(status: &ProviderStatus, error: Option<&str>) -> String {
-    match status {
-        ProviderStatus::AuthRequired => "sign-in required".to_string(),
-        ProviderStatus::Error => "unavailable".to_string(),
-        ProviderStatus::Fresh => "no usage".to_string(),
-        ProviderStatus::Unknown(_) => error.unwrap_or("unavailable").to_string(),
+/// Short human phrase for a non-live provider's dim line. crew-watch's own
+/// OpenRouter line (the only one with a `source`) carries its failure in fixed
+/// short words, shown as they are; quota-axi's error texts are not made for
+/// the row and read `unavailable`.
+fn status_phrase(p: &ProviderQuota) -> String {
+    let error = p.error.as_deref();
+    match &p.status {
+        ProviderStatus::AuthRequired => "sign-in required",
+        ProviderStatus::Error if p.source.is_some() => error.unwrap_or("unavailable"),
+        ProviderStatus::Error => "unavailable",
+        ProviderStatus::Fresh => "no usage",
+        ProviderStatus::Unknown(_) => error.unwrap_or("unavailable"),
     }
+    .to_string()
 }
 
 /// Single status word for the dialog's live note (e.g. `fresh`).
@@ -520,11 +522,14 @@ fn status_word(status: &ProviderStatus) -> String {
     }
 }
 
-fn dim_status_line(id: &str, status: &ProviderStatus, error: Option<&str>) -> Vec<RowSegment> {
+fn dim_status_line(p: &ProviderQuota) -> Vec<RowSegment> {
     // `{id:<7}` field + one separator space keeps the phrase column aligned
     // across providers and guarantees a gap even for a 7-char id (e.g. copilot).
-    let phrase = status_phrase(status, error);
-    vec![RowSegment::plain(format!(" {:<7} {}", id, phrase))]
+    vec![RowSegment::plain(format!(
+        " {:<7} {}",
+        p.id,
+        status_phrase(p)
+    ))]
 }
 
 // ---------------------------------------------------------------------------
@@ -1744,11 +1749,11 @@ mod tests {
     fn openrouter_failed_part_and_note_show_on_the_headline() {
         let mut p = or_management();
         p.usage = None;
-        p.error = Some("unavailable".to_string());
+        p.error = Some("timed out".to_string());
         p.note = Some("key expires in 3d1h".to_string());
         assert_eq!(
             headline_text(&p).as_deref(),
-            Some("left $74.50  key expires in 3d1h  unavailable")
+            Some("left $74.50  key expires in 3d1h  timed out")
         );
         assert_eq!(provider_line_count(&p), 1);
         // A partial answer says so.
@@ -1757,6 +1762,30 @@ mod tests {
         assert!(detail_text(&p, ", ")
             .unwrap()
             .starts_with("1d $3.20 (partial)  "));
+    }
+
+    #[test]
+    fn openrouter_failure_without_figures_says_why() {
+        for words in [
+            "timed out",
+            "no connection",
+            "rate limited",
+            "OpenRouter error 503",
+            "unexpected answer",
+            "needs a management key",
+        ] {
+            let mut p = or_base();
+            p.status = ProviderStatus::Error;
+            p.error = Some(words.to_string());
+            let line = format!(" openrouter {words}");
+            assert_eq!(render(&build_provider_line(&p, NOW, 200)), line);
+            assert_eq!(render(&build_quota_rows(&[&p], NOW, 200)[0]), line);
+            assert_eq!(once_lines(&p, NOW), [format!("openrouter: {words}")]);
+            assert_eq!(dialog_note(&p), words);
+            // quota-axi's own provider of that id keeps the short phrase.
+            p.source = None;
+            assert_eq!(once_lines(&p, NOW), ["openrouter: unavailable"]);
+        }
     }
 
     #[test]

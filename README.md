@@ -362,7 +362,16 @@ quota openrouter: pi has no OpenRouter key
 
 A refused key (expired, revoked, mistyped) shows `sign-in required`; a regular
 key in `CREW_WATCH_OPENROUTER_KEY` shows `needs a management key`. A management
-key that expires within a week adds a `key expires in …` note.
+key that expires within a week adds a `key expires in …` note. Any other failure
+is named too, after whatever figures were still read:
+
+| Words | Meaning |
+|-------|---------|
+| `timed out` | OpenRouter did not answer in time |
+| `no connection` | `openrouter.ai` could not be reached, or the secure connection failed |
+| `rate limited` | OpenRouter refused the request as one too many (status 429) |
+| `OpenRouter error <status>` | OpenRouter answered with that error status |
+| `unexpected answer` | OpenRouter answered with something crew-watch cannot read |
 
 **The harness in use** is the harness of the agent session whose working
 directory is the firstmate home (`--fm-home`); of several, the one running
