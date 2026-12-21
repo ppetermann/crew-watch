@@ -19,12 +19,22 @@
 //!
 //! ureq with rustls: `https` only, to the one fixed host, no redirects, no
 //! proxy from the environment, a fixed user agent, a size cap on every body,
-//! and the caller's deadline over the whole fetch. Status codes are data:
-//! `401` is "sign-in required", `403` on the key list is "needs a management
-//! key", anything else "unavailable". Each part fails alone (a refused
-//! analytics query still leaves the limit), and no response body or transport
-//! error text is ever relayed. Nothing here runs on the `/proc` tick path:
-//! [`spawn_poller`] fetches on its own thread at the quota cadence.
+//! and the caller's timeout over the whole fetch. Each part fails alone (a
+//! refused analytics query still leaves the limit), and the first failure
+//! names the line's error in fixed words: "sign-in required" (`401`), "needs
+//! a management key" (`403`), "rate limited" (`429`), "OpenRouter error
+//! <status>" (any other status), "timed out", "no connection" (DNS, TCP or
+//! TLS) and "unexpected answer" (a body not of the expected shape). No
+//! response body or transport error text is ever relayed. Nothing here runs
+//! on the `/proc` tick path: [`spawn_poller`] fetches on its own thread at
+//! the quota cadence.
+//!
+//! The management key's four requests run in sequence, and each has a part of
+//! the timeout no other request can use up: `/key` 30%, `/keys` 20% (all its
+//! pages), `/credits` 20%, the spend query 30%. Time a request leaves unused
+//! goes to the ones after it, so one stalled request leaves the others their
+//! answers (without the key list the line is about all keys). The harness
+//! key's single request has the whole timeout.
 //!
 //! ## Secrets
 //!
@@ -369,10 +379,7 @@ fn now_epoch() -> u64 {
 /// failed to parse or any transport error text.
 enum Reply {
     Ok(Json),
-    /// A non-200 status.
-    Status(u16),
-    /// Transport failure, timeout or an unparseable body.
-    Failed,
+    Failed(Failure),
 }
 
 /// The failure of one part of the fetch, as the line reports it.
@@ -380,23 +387,77 @@ enum Reply {
 enum Failure {
     SignIn,
     NeedsManagement,
-    Unavailable,
+    RateLimited,
+    /// Any other status OpenRouter refused the request with.
+    Status(u16),
+    TimedOut,
+    /// DNS, TCP or TLS failure, or a connection lost before the answer ended.
+    NoConnection,
+    /// An answer that is not HTTP, not JSON, too large or of another shape.
+    UnexpectedAnswer,
 }
 
 impl Failure {
-    fn from_reply(r: &Reply) -> Self {
-        match r {
-            Reply::Status(401) => Failure::SignIn,
-            Reply::Status(403) => Failure::NeedsManagement,
-            _ => Failure::Unavailable,
+    /// The failure a non-200 status stands for.
+    fn from_status(status: u16) -> Self {
+        match status {
+            401 => Failure::SignIn,
+            403 => Failure::NeedsManagement,
+            429 => Failure::RateLimited,
+            // A success without the body asked for.
+            201..=299 => Failure::UnexpectedAnswer,
+            s => Failure::Status(s),
         }
     }
 
-    fn phrase(self) -> &'static str {
+    fn from_error(e: &ureq::Error) -> Self {
+        match e {
+            ureq::Error::Timeout(_) => Failure::TimedOut,
+            // The operating system's own connect or read timeout.
+            ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::TimedOut => Failure::TimedOut,
+            ureq::Error::Protocol(_)
+            | ureq::Error::LargeResponseHeader(..)
+            | ureq::Error::BodyExceedsLimit(_) => Failure::UnexpectedAnswer,
+            _ => Failure::NoConnection,
+        }
+    }
+
+    /// Fixed words, plus at most the status number.
+    fn phrase(self) -> String {
         match self {
-            Failure::SignIn => "sign-in required",
-            Failure::NeedsManagement => "needs a management key",
-            Failure::Unavailable => "unavailable",
+            Failure::SignIn => "sign-in required".to_string(),
+            Failure::NeedsManagement => "needs a management key".to_string(),
+            Failure::RateLimited => "rate limited".to_string(),
+            Failure::Status(s) => format!("OpenRouter error {s}"),
+            Failure::TimedOut => "timed out".to_string(),
+            Failure::NoConnection => "no connection".to_string(),
+            Failure::UnexpectedAnswer => "unexpected answer".to_string(),
+        }
+    }
+}
+
+/// One step of a fetch, for its share of the timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// The harness key's only request.
+    HarnessKey,
+    /// `GET /key` of a management key.
+    SelfCheck,
+    /// `GET /keys`, all pages together.
+    KeyList,
+    Credits,
+    Spend,
+}
+
+impl Step {
+    /// Tenths of the timeout held back for the steps after this one. The
+    /// difference to the step before is what a step has at the least.
+    fn reserved_tenths(self) -> u32 {
+        match self {
+            Step::SelfCheck => 7,
+            Step::KeyList => 5,
+            Step::Credits => 3,
+            Step::Spend | Step::HarnessKey => 0,
         }
     }
 }
@@ -404,6 +465,8 @@ impl Failure {
 struct Client {
     agent: ureq::Agent,
     base: String,
+    timeout: Duration,
+    /// End of the whole fetch: `timeout` after the client was built.
     deadline: Instant,
 }
 
@@ -424,18 +487,26 @@ impl Client {
         Self {
             agent: config.into(),
             base,
+            timeout,
             deadline: Instant::now() + timeout,
         }
     }
 
-    fn remaining(&self) -> Option<Duration> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
+    /// When `step` must have ended for the later steps to keep their share.
+    fn step_deadline(&self, step: Step) -> Instant {
+        self.deadline - self.timeout / 10 * step.reserved_tenths()
+    }
+
+    fn remaining(&self, step: Step) -> Option<Duration> {
+        let left = self
+            .step_deadline(step)
+            .saturating_duration_since(Instant::now());
         (!left.is_zero()).then_some(left)
     }
 
-    fn get(&self, key: &OpenRouterKey, path: &str) -> Reply {
-        let Some(left) = self.remaining() else {
-            return Reply::Failed;
+    fn get(&self, step: Step, key: &OpenRouterKey, path: &str) -> Reply {
+        let Some(left) = self.remaining(step) else {
+            return Reply::Failed(Failure::TimedOut);
         };
         let resp = self
             .agent
@@ -449,9 +520,9 @@ impl Client {
         Self::reply(resp)
     }
 
-    fn post(&self, key: &OpenRouterKey, path: &str, body: &Json) -> Reply {
-        let Some(left) = self.remaining() else {
-            return Reply::Failed;
+    fn post(&self, step: Step, key: &OpenRouterKey, path: &str, body: &Json) -> Reply {
+        let Some(left) = self.remaining(step) else {
+            return Reply::Failed(Failure::TimedOut);
         };
         let resp = self
             .agent
@@ -467,24 +538,27 @@ impl Client {
     }
 
     fn reply(resp: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Reply {
-        let Ok(resp) = resp else {
-            return Reply::Failed;
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => return Reply::Failed(Failure::from_error(&e)),
         };
         let status = resp.status().as_u16();
         if status != 200 {
-            return Reply::Status(status);
+            return Reply::Failed(Failure::from_status(status));
         }
-        let Ok(text) = resp
+        // Bytes, not a string: a body that is not UTF-8 is an answer that does
+        // not parse, not a transport failure.
+        let body = resp
             .into_body()
             .into_with_config()
             .limit(MAX_BODY_BYTES)
-            .read_to_string()
-        else {
-            return Reply::Failed;
-        };
-        match serde_json::from_str(&text) {
-            Ok(v) => Reply::Ok(v),
-            Err(_) => Reply::Failed,
+            .read_to_vec();
+        match body {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(v) => Reply::Ok(v),
+                Err(_) => Reply::Failed(Failure::UnexpectedAnswer),
+            },
+            Err(e) => Reply::Failed(Failure::from_error(&e)),
         }
     }
 }
@@ -602,7 +676,7 @@ fn fail(p: &mut ProviderQuota, f: Failure) {
             Failure::SignIn => ProviderStatus::AuthRequired,
             _ => ProviderStatus::Error,
         };
-        p.error = Some(f.phrase().to_string());
+        p.error = Some(f.phrase());
     }
 }
 
@@ -649,16 +723,13 @@ fn read_harness_key(
     now: u64,
 ) -> ProviderQuota {
     let mut p = new_provider(runtime.to_string());
-    let reply = client.get(key, "/key");
-    let Reply::Ok(body) = &reply else {
-        fail(&mut p, Failure::from_reply(&reply));
-        return p;
-    };
-    let Some(d) = data(body) else {
-        fail(&mut p, Failure::Unavailable);
-        return p;
-    };
-    apply_self_description(&mut p, d, now);
+    match client.get(Step::HarnessKey, key, "/key") {
+        Reply::Ok(body) => match data(&body).filter(|d| d.is_object()) {
+            Some(d) => apply_self_description(&mut p, d, now),
+            None => fail(&mut p, Failure::UnexpectedAnswer),
+        },
+        Reply::Failed(f) => fail(&mut p, f),
+    }
     p
 }
 
@@ -813,10 +884,13 @@ fn read_management(
     let mut p = new_provider("all keys".to_string());
 
     // 1. Is it a management key, and when does it expire.
-    let reply = client.get(key, "/key");
-    match &reply {
+    match client.get(Step::SelfCheck, key, "/key") {
         Reply::Ok(body) => {
-            if let Some(exp) = data(body)
+            let d = data(&body).filter(|d| d.is_object());
+            if d.is_none() {
+                fail(&mut p, Failure::UnexpectedAnswer);
+            }
+            if let Some(exp) = d
                 .and_then(|d| str_of(d.get("expires_at")))
                 .and_then(parse_iso8601_utc_epoch)
             {
@@ -828,27 +902,29 @@ fn read_management(
             }
         }
         // An expired or wrong key fails every request: say so and stop.
-        Reply::Status(401) => {
+        Reply::Failed(Failure::SignIn) => {
             fail(&mut p, Failure::SignIn);
             return (p, Vec::new());
         }
-        other => fail(&mut p, Failure::from_reply(other)),
+        Reply::Failed(f) => fail(&mut p, f),
     }
 
     // 2. The key list.
     let mut keys: Vec<ListedKey> = Vec::new();
     let mut listed = true;
     for page in 0..MAX_KEY_PAGES {
-        let reply = client.get(key, &format!("/keys?offset={}", page * KEYS_PAGE));
-        let Reply::Ok(body) = &reply else {
-            fail(&mut p, Failure::from_reply(&reply));
-            listed = false;
-            break;
+        let path = format!("/keys?offset={}", page * KEYS_PAGE);
+        let parsed = match client.get(Step::KeyList, key, &path) {
+            Reply::Ok(body) => parse_keys_page(&body).ok_or(Failure::UnexpectedAnswer),
+            Reply::Failed(f) => Err(f),
         };
-        let Some((mut page_keys, raw_len)) = parse_keys_page(body) else {
-            fail(&mut p, Failure::Unavailable);
-            listed = false;
-            break;
+        let (mut page_keys, raw_len) = match parsed {
+            Ok(page) => page,
+            Err(f) => {
+                fail(&mut p, f);
+                listed = false;
+                break;
+            }
         };
         keys.append(&mut page_keys);
         if raw_len < KEYS_PAGE {
@@ -878,13 +954,16 @@ fn read_management(
     };
 
     // 3. The account's balance.
-    let reply = client.get(key, "/credits");
-    let credits = match &reply {
-        Reply::Ok(body) => {
-            data(body).and_then(|d| Some(num(d.get("total_credits"))? - num(d.get("total_usage"))?))
-        }
-        other => {
-            fail(&mut p, Failure::from_reply(other));
+    let credits = match client.get(Step::Credits, key, "/credits") {
+        Reply::Ok(body) => data(&body)
+            .and_then(|d| Some(num(d.get("total_credits"))? - num(d.get("total_usage"))?))
+            .ok_or(Failure::UnexpectedAnswer),
+        Reply::Failed(f) => Err(f),
+    };
+    let credits = match credits {
+        Ok(c) => Some(c),
+        Err(f) => {
+            fail(&mut p, f);
             None
         }
     };
@@ -910,10 +989,9 @@ fn read_management(
     // whole account's under that name.
     if pick != Pick::Missing {
         let body = analytics_body(window, picked.map(|k| k.hash.as_str()), now);
-        let reply = client.post(key, "/analytics/query", &body);
-        match &reply {
+        match client.post(Step::Spend, key, "/analytics/query", &body) {
             Reply::Ok(body) => {
-                let inner = data(body);
+                let inner = data(&body);
                 let rows = inner.and_then(|d| d.get("data")).and_then(Json::as_array);
                 match rows {
                     Some(rows) => {
@@ -924,10 +1002,10 @@ fn read_management(
                             .unwrap_or(false);
                         p.usage = Some(summarize_usage(rows, window, truncated));
                     }
-                    None => fail(&mut p, Failure::Unavailable),
+                    None => fail(&mut p, Failure::UnexpectedAnswer),
                 }
             }
-            other => fail(&mut p, Failure::from_reply(other)),
+            Reply::Failed(f) => fail(&mut p, f),
         }
     }
     (p, key_names)
@@ -964,7 +1042,12 @@ mod tests {
         status: u16,
         body: String,
         location: Option<String>,
+        /// How long the answer is held back.
+        delay: Duration,
     }
+
+    /// Longer than any client in these tests waits.
+    const STALL: Duration = Duration::from_secs(20);
 
     fn route(method: &'static str, path: &'static str, status: u16, body: &str) -> Route {
         Route {
@@ -973,6 +1056,7 @@ mod tests {
             status,
             body: body.to_string(),
             location: None,
+            delay: Duration::ZERO,
         }
     }
 
@@ -988,10 +1072,13 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             let log = Arc::new(Mutex::new(Vec::new()));
             let log2 = Arc::clone(&log);
+            let routes = Arc::new(routes);
             thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { continue };
-                    serve(stream, &routes, &log2);
+                    // A thread each, so a stalled answer holds up no other.
+                    let (routes, log) = (Arc::clone(&routes), Arc::clone(&log2));
+                    thread::spawn(move || serve(stream, &routes, &log));
                 }
             });
             Self {
@@ -1046,6 +1133,9 @@ mod tests {
         let found = routes
             .iter()
             .find(|r| r.method == method && format!("/api/v1{}", r.path) == path);
+        if let Some(r) = found {
+            thread::sleep(r.delay);
+        }
         let (status, text, location) = match found {
             Some(r) => (r.status, r.body.clone(), r.location.clone()),
             None => (404, "{}".to_string(), None),
@@ -1359,7 +1449,134 @@ mod tests {
             .unwrap();
         assert_eq!(p.figures[0].id, "limit_left");
         assert!(p.usage.is_none());
-        assert_eq!(p.error.as_deref(), Some("unavailable"));
+        assert_eq!(p.error.as_deref(), Some("OpenRouter error 408"));
+    }
+
+    /// The full line's routes with one of them replaced.
+    fn routes_with(path: &str, change: impl Fn(&mut Route)) -> Vec<Route> {
+        let mut routes = full_routes();
+        change(routes.iter_mut().find(|r| r.path == path).unwrap());
+        routes
+    }
+
+    fn harness_source() -> (OpenRouterSource, HarnessEnv) {
+        let tmp = std::env::temp_dir().join("cw-or-nonexistent");
+        let source = OpenRouterSource::Harness {
+            runtime: "pi".to_string(),
+            project_dir: tmp.clone(),
+        };
+        (source, harness_env(&tmp))
+    }
+
+    #[test]
+    fn a_refusing_status_is_named() {
+        for (status, words) in [
+            (401, "sign-in required"),
+            (403, "needs a management key"),
+            (429, "rate limited"),
+            (404, "OpenRouter error 404"),
+            (500, "OpenRouter error 500"),
+            (503, "OpenRouter error 503"),
+            (204, "unexpected answer"),
+        ] {
+            // The spend query fails: the limit still shows, with the words.
+            let stub = Stub::start(routes_with("/analytics/query", |r| {
+                r.status = status;
+                r.body = if status == 204 { "" } else { "{}" }.to_string();
+            }));
+            let p = run(&stub, &management(None), &HarnessEnv::default())
+                .provider
+                .unwrap();
+            assert_eq!(p.error.as_deref(), Some(words));
+            assert_eq!(p.figures[0].id, "limit_left", "{status}");
+            // The harness key's only request fails.
+            let stub = Stub::start(vec![route("GET", "/key", status, "")]);
+            let (source, env) = harness_source();
+            let p = run(&stub, &source, &env).provider.unwrap();
+            assert_eq!(p.error.as_deref(), Some(words));
+        }
+    }
+
+    #[test]
+    fn an_answer_of_another_shape_is_unexpected() {
+        for path in ["/key", "/keys", "/credits", "/analytics/query"] {
+            for body in ["<html>", r#"{"data": 1}"#, r#"{"other": {}}"#] {
+                let stub = Stub::start(routes_with(path, |r| r.body = body.to_string()));
+                let p = run(&stub, &management(None), &HarnessEnv::default())
+                    .provider
+                    .unwrap();
+                assert_eq!(p.status, ProviderStatus::Error, "{path} {body}");
+                assert_eq!(
+                    p.error.as_deref(),
+                    Some("unexpected answer"),
+                    "{path} {body}"
+                );
+                assert!(!p.figures.is_empty(), "{path} {body}: the rest shows");
+            }
+        }
+        for body in ["<html>", r#"{"data": 1}"#, r#"{"other": {}}"#] {
+            let stub = Stub::start(vec![route("GET", "/key", 200, body)]);
+            let (source, env) = harness_source();
+            let p = run(&stub, &source, &env).provider.unwrap();
+            assert_eq!(p.error.as_deref(), Some("unexpected answer"), "{body}");
+        }
+    }
+
+    /// The line with one stalled route, read with a 3s timeout, and how long
+    /// the fetch took.
+    fn run_stalled(path: &str) -> (ProviderQuota, Duration) {
+        let stub = Stub::start(routes_with(path, |r| r.delay = STALL));
+        let started = Instant::now();
+        let client = Client::build(stub.base.clone(), false, Duration::from_secs(3));
+        let r = fetch_with(&client, &management(None), &HarnessEnv::default(), NOW);
+        (r.provider.unwrap(), started.elapsed())
+    }
+
+    #[test]
+    fn slow_spend_query_keeps_the_balance() {
+        let (p, took) = run_stalled("/analytics/query");
+        assert_eq!(p.error.as_deref(), Some("timed out"));
+        assert_eq!(p.figures[0].id, "limit_left");
+        assert_eq!(p.figures[0].usd, 74.5);
+        assert!(p.usage.is_none());
+        assert!(took < Duration::from_secs(5), "bounded: {took:?}");
+    }
+
+    #[test]
+    fn slow_balance_requests_leave_the_rest_of_the_line() {
+        for (path, figure) in [
+            ("/key", "limit_left"),
+            ("/keys", "credits_left"),
+            ("/credits", "limit_left"),
+        ] {
+            let (p, _) = run_stalled(path);
+            assert_eq!(p.error.as_deref(), Some("timed out"), "{path}");
+            assert_eq!(p.figures[0].id, figure, "{path}");
+            assert!(p.usage.is_some(), "{path}: the spend query had its time");
+        }
+    }
+
+    #[test]
+    fn every_request_stalled_still_ends_at_the_timeout() {
+        let mut routes = full_routes();
+        routes.iter_mut().for_each(|r| r.delay = STALL);
+        let stub = Stub::start(routes);
+        let started = Instant::now();
+        let client = Client::build(stub.base.clone(), false, Duration::from_secs(1));
+        let r = fetch_with(&client, &management(None), &HarnessEnv::default(), NOW);
+        let took = started.elapsed();
+        assert_eq!(r.provider.unwrap().error.as_deref(), Some("timed out"));
+        assert!(took < Duration::from_secs(3), "bounded: {took:?}");
+        assert_eq!(stub.requests().len(), 4, "each request had its own time");
+    }
+
+    #[test]
+    fn step_shares_of_the_timeout() {
+        let c = Client::build(String::new(), false, Duration::from_secs(10));
+        let ends = [Step::SelfCheck, Step::KeyList, Step::Credits, Step::Spend]
+            .map(|s| (c.deadline - c.step_deadline(s)).as_secs());
+        assert_eq!(ends, [7, 5, 3, 0], "3s, 2s, 2s and 3s of 10s");
+        assert_eq!(c.step_deadline(Step::HarnessKey), c.deadline);
     }
 
     #[test]
@@ -1520,8 +1737,8 @@ mod tests {
         let mut r = route("GET", "/key", 302, "{}");
         r.location = Some(format!("http://127.0.0.1:{}/api/v1/key", elsewhere.port));
         let stub = Stub::start(vec![r]);
-        let reply = stub.client().get(&key(), "/key");
-        assert!(matches!(reply, Reply::Status(302)));
+        let reply = stub.client().get(Step::HarnessKey, &key(), "/key");
+        assert!(matches!(reply, Reply::Failed(Failure::Status(302))));
         assert!(
             elsewhere.requests().is_empty(),
             "key sent to a redirect target"
@@ -1533,27 +1750,46 @@ mod tests {
         // https_only: a plain-http base fails before anything is sent.
         let stub = Stub::start(vec![route("GET", "/key", 200, SELF_REGULAR)]);
         let c = Client::build(stub.base.clone(), true, Duration::from_secs(5));
-        assert!(matches!(c.get(&key(), "/key"), Reply::Failed));
+        assert!(matches!(
+            c.get(Step::HarnessKey, &key(), "/key"),
+            Reply::Failed(Failure::NoConnection)
+        ));
         assert!(stub.requests().is_empty());
         assert_eq!(API_BASE, "https://openrouter.ai/api/v1");
     }
 
     #[test]
-    fn unparseable_body_and_unreachable_host_are_unavailable() {
-        let stub = Stub::start(vec![route("GET", "/key", 200, "not json")]);
-        assert!(matches!(stub.client().get(&key(), "/key"), Reply::Failed));
+    fn unreachable_host_and_failed_tls_are_no_connection() {
         // A closed port.
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
-        let c = Client::build(
+        // A server that does not speak TLS.
+        let stub = Stub::start(full_routes());
+        for base in [
             format!("http://127.0.0.1:{port}/api/v1"),
-            false,
-            Duration::from_secs(2),
-        );
-        assert!(matches!(c.get(&key(), "/key"), Reply::Failed));
+            format!("https://127.0.0.1:{}/api/v1", stub.port),
+        ] {
+            let c = Client::build(base.clone(), false, Duration::from_secs(5));
+            let r = fetch_with(&c, &management(None), &HarnessEnv::default(), NOW);
+            let p = r.provider.unwrap();
+            assert_eq!(p.status, ProviderStatus::Error);
+            assert_eq!(p.error.as_deref(), Some("no connection"), "{base}");
+            assert!(p.figures.is_empty() && p.usage.is_none());
+        }
+        assert!(stub.requests().is_empty());
+    }
+
+    #[test]
+    fn oversized_body_is_an_unexpected_answer() {
+        let big = " ".repeat(MAX_BODY_BYTES as usize + 1);
+        let stub = Stub::start(vec![route("GET", "/key", 200, &big)]);
+        assert!(matches!(
+            stub.client().get(Step::HarnessKey, &key(), "/key"),
+            Reply::Failed(Failure::UnexpectedAnswer)
+        ));
     }
 
     #[test]

@@ -73,7 +73,9 @@ stalled or dead monitor.
 
 The OpenRouter reader runs on the same thread, side by side with quota-axi and
 under the same 10s bound: a management key costs four requests per fetch, a
-harness's key one, no key none.
+harness's key one, no key none. The four run in sequence, each with a share of
+the bound held back for it, so one stalled request cannot use up the time of the
+ones after it; the shares are in `src/openrouter.rs`'s header.
 
 ## OpenRouter
 
@@ -116,9 +118,9 @@ the runtime id itself.
 - OpenRouter answers are read the same way: numbers may arrive as numeric
   strings, `null` is "none", and each part of a fetch fails alone (a refused
   analytics query still leaves the limit). A failure becomes a fixed phrase
-  (`sign-in required`, `needs a management key`, `unavailable`); no response
-  body or transport error text is relayed, so nothing an answer echoes back can
-  reach the screen.
+  that names its kind (`timed out`, `no connection`, `OpenRouter error 503`; the
+  list is in `src/openrouter.rs`'s header); no response body or transport error
+  text is relayed, so nothing an answer echoes back can reach the screen.
 - The quota payload is parsed schema-tolerantly: unknown fields are ignored,
   optional ones default, and an unrecognised schema version is not fatal. An
   additive upstream change keeps working; a genuinely broken payload reports the
