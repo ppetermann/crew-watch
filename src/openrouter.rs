@@ -32,8 +32,9 @@
 //! The management key's four requests run in sequence, and each has a part of
 //! the timeout no other request can use up: `/key` 30%, `/keys` 20% (all its
 //! pages), `/credits` 20%, the spend query 30%. Time a request leaves unused
-//! goes to the ones after it, so one stalled request costs its own part of
-//! the line only. The harness key's single request has the whole timeout.
+//! goes to the ones after it, so one stalled request leaves the others their
+//! answers (without the key list the line is about all keys). The harness
+//! key's single request has the whole timeout.
 //!
 //! ## Secrets
 //!

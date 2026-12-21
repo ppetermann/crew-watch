@@ -74,9 +74,8 @@ stalled or dead monitor.
 The OpenRouter reader runs on the same thread, side by side with quota-axi and
 under the same 10s bound: a management key costs four requests per fetch, a
 harness's key one, no key none. The four run in sequence, each with a share of
-the bound held back for it (`/key` 3s, `/keys` 2s, `/credits` 2s, the spend
-query 3s; unused time passes on to the later ones), so one stalled request
-costs its own part of the line and not the parts after it.
+the bound held back for it, so one stalled request cannot use up the time of the
+ones after it; the shares are in `src/openrouter.rs`'s header.
 
 ## OpenRouter
 
