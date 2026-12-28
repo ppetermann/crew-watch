@@ -64,9 +64,12 @@ pub struct ProviderQuota {
     /// key). `None` for quota-axi's providers.
     pub usage: Option<ModelUsage>,
     /// Whose key the line is about: a key name or `all keys` for a
-    /// management key, the harness id for a harness's key.
+    /// management key, the harness id for a harness's key. `None` for
+    /// quota-axi's providers: the row takes a `source` to mean crew-watch's
+    /// own OpenRouter line and shows its error text as it is.
     pub source: Option<String>,
-    /// A short note for the line (e.g. `key expires in 3d`).
+    /// A short note for the line (e.g. `key expires in 3d`). `None` for
+    /// quota-axi's providers.
     pub note: Option<String>,
 }
 

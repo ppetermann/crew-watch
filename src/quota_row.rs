@@ -498,8 +498,9 @@ pub fn dialog_note(p: &ProviderQuota) -> String {
 
 /// Short human phrase for a non-live provider's dim line. crew-watch's own
 /// OpenRouter line (the only one with a `source`) carries its failure in fixed
-/// short words, shown as they are; quota-axi's error texts are not made for
-/// the row and read `unavailable`.
+/// short words, shown as they are. A quota-axi provider with status `error`
+/// reads `unavailable` whatever its error text says; one with a status
+/// crew-watch does not know (e.g. `stale`) shows its error text.
 fn status_phrase(p: &ProviderQuota) -> String {
     let error = p.error.as_deref();
     match &p.status {
